@@ -204,12 +204,22 @@
     /* 棋子字号随棋盘实际宽度等比缩放（--piece-font 由 JS 实时写入） */
     #board-surface {
       --piece-font: 26px;
+      cursor: pointer;
     }
 
     .piece-token {
       font-size: var(--piece-font, 26px);
       line-height: 1;
       -webkit-touch-callout: none;
+    }
+
+    /* 棋盘交互统一由 #board-surface 代理坐标换算：
+       覆盖层与棋子不再拦截点击/触摸，避免棋子层与热点层互相遮挡导致无法走子 */
+    #board-markers-layer,
+    #board-pieces-layer,
+    #board-markers-layer *,
+    #board-pieces-layer * {
+      pointer-events: none !important;
     }
 
     /* 开局库列表：桌面端纵向滚动；手机端改为横向滑动卡片 */
@@ -425,18 +435,18 @@
         <div id="top-coords" class="grid grid-cols-9 text-center text-[11px] sm:text-xs font-bold text-[#3B2618] mb-1 px-[4.5%] tracking-wider"></div>
 
         <!-- 棋盘核心区域 (9:10 比例) -->
-        <div id="board-surface" class="relative w-full aspect-[9/10] xiangqi-board-surface rounded-lg overflow-hidden">
+        <div id="board-surface" class="relative w-full aspect-[9/10] xiangqi-board-surface rounded-lg overflow-hidden" onclick="onBoardSurfaceClick(event)">
           <!-- SVG 棋盘网格 -->
           <svg id="board-grid-svg" viewBox="0 0 900 1000" class="absolute inset-0 w-full h-full pointer-events-none"></svg>
 
           <!-- SVG 箭头层（上一步与提示） -->
           <svg id="board-arrow-svg" viewBox="0 0 900 1000" class="absolute inset-0 w-full h-full pointer-events-none z-10"></svg>
 
-          <!-- 交互热点与合法走法提示层 -->
-          <div id="board-markers-layer" class="absolute inset-0 z-[15]"></div>
-
           <!-- 棋子层 -->
           <div id="board-pieces-layer" class="absolute inset-0 z-20"></div>
+
+          <!-- 合法走法提示层（位于棋子上方，保证吃子高亮环清晰可见；不拦截点击） -->
+          <div id="board-markers-layer" class="absolute inset-0 z-30"></div>
         </div>
 
         <!-- 底部坐标 -->
@@ -571,7 +581,7 @@
         <!-- 交互式着法记录表 -->
         <div class="rounded-xl border border-[#DFCBB0] bg-white overflow-hidden">
           <div class="px-3 py-2 bg-[#F3E8D6] border-b border-[#DFCBB0] flex items-center justify-between">
-            <span class="text-xs font-bold text-[#3B2618]">📜 棋谱着法记录（点击任意步跳转）</span>
+            <span id="history-title" class="text-xs font-bold text-[#3B2618]">📜 棋谱着法记录（点击任意步跳转）</span>
             <span id="history-count" class="text-[11px] text-[#7A5C43]">0 回合</span>
           </div>
           <div id="move-history-table" class="max-h-[240px] overflow-y-auto custom-scroll divide-y divide-[#F3E8D6] text-xs">
@@ -791,6 +801,9 @@
       showCoords: true,
       soundEnabled: true,
       autoPlayTimer: null,
+      aiTimer: null,
+      drillTimer: null,
+      epoch: 0, // 局面代次：取消/切换后让过期的异步回调自动失效
       gameOver: false,
       gameOverMessage: '',
 
@@ -804,6 +817,7 @@
       playerSide: 'r',
       aiDifficulty: 2, // 1:入门, 2:进阶, 3:挑战
       aiThinking: false,
+      playBaseStep: 0, // 进入实战时的局面步数：此前的定式步不参与悔棋
 
       // 本地存储掌握进度
       mastered: {}
@@ -813,18 +827,36 @@
        3. 音效引擎 (Web Audio API 合成木质落子声，无外部依赖)
        ========================================================================= */
     let audioCtx = null;
+    function ensureAudioContext() {
+      try {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return null;
+          audioCtx = new Ctx();
+        }
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        return audioCtx;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // 移动端浏览器 / WebView 要求用户手势后才能播放声音：首次触摸即解锁音频上下文
+    document.addEventListener('pointerdown', function unlockAudioOnFirstGesture() {
+      if (state.soundEnabled) ensureAudioContext();
+      document.removeEventListener('pointerdown', unlockAudioOnFirstGesture);
+    }, { passive: true });
+
     function playWoodSound(type = 'move') {
       if (!state.soundEnabled) return;
       try {
-        if (!audioCtx) {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        if (audioCtx.state === 'suspended') audioCtx.resume();
-        const now = audioCtx.currentTime;
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
+        const ctx = ensureAudioContext();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
         osc.connect(gain);
-        gain.connect(audioCtx.destination);
+        gain.connect(ctx.destination);
 
         if (type === 'capture') {
           osc.type = 'triangle';
@@ -1445,18 +1477,16 @@
       for (const [tr, tc] of state.legalMovesForSelected) {
         const pos = toDisplayCoords(tr, tc);
         const isCapture = Boolean(state.board[tr][tc]);
-        const targetBtn = document.createElement('button');
-        targetBtn.type = 'button';
-        targetBtn.onclick = () => onSquareClick(tr, tc);
-        targetBtn.className = 'absolute flex items-center justify-center z-30 cursor-pointer';
-        targetBtn.style.cssText = `left:${pos.xPct}%; top:${pos.yPct}%; width:10.5%; height:9.5%; transform:translate(-50%,-50%);`;
+        const targetMark = document.createElement('div');
+        targetMark.className = 'absolute flex items-center justify-center';
+        targetMark.style.cssText = `left:${pos.xPct}%; top:${pos.yPct}%; width:10.5%; height:9.5%; transform:translate(-50%,-50%);`;
 
         if (isCapture) {
-          targetBtn.innerHTML = `<span class="w-full h-full rounded-full border-[3.5px] border-red-600/85 bg-red-500/15 animate-pulse"></span>`;
+          targetMark.innerHTML = `<span class="w-full h-full rounded-full border-[3.5px] border-red-600/85 bg-red-500/15 animate-pulse"></span>`;
         } else {
-          targetBtn.innerHTML = `<span class="w-3.5 h-3.5 sm:w-4 sm:h-4 rounded-full bg-emerald-600/80 shadow ring-2 ring-white/80"></span>`;
+          targetMark.innerHTML = `<span class="w-4 h-4 rounded-full bg-emerald-600/85 shadow ring-2 ring-white/80"></span>`;
         }
-        markersLayer.appendChild(targetBtn);
+        markersLayer.appendChild(targetMark);
       }
 
       // 渲染棋子
@@ -1473,10 +1503,6 @@
           el.className = `piece-token font-kai font-bold ${p.color === 'r' ? 'piece-red' : 'piece-black'} ${isSelected ? 'piece-selected' : ''} ${isLastTo && !isSelected ? 'piece-last-move' : ''} ${isKingChecked ? 'piece-in-check' : ''}`;
           el.style.cssText = `left:${pos.xPct}%; top:${pos.yPct}%; width:9.8%; height:8.8%;`;
           el.textContent = PIECE_CHARS[p.color][p.type];
-          el.onclick = (e) => {
-            e.stopPropagation();
-            onSquareClick(r, c);
-          };
           piecesLayer.appendChild(el);
         }
       }
@@ -1492,6 +1518,7 @@
     }
 
     function selectOpening(openingId, jumpToFinal = true) {
+      cancelPendingActions();
       stopAutoPlay();
       state.openingId = openingId;
       state.selected = null;
@@ -1552,7 +1579,11 @@
 
       renderOpeningList();
       renderAllUI();
-      if (state.mode === 'play') maybeTriggerAIMove();
+      if (state.mode === 'play') {
+        // 在实战模式切换开局：新的定式末步作为实战起点，定式步不可被悔棋撤销
+        state.playBaseStep = state.currentStep;
+        maybeTriggerAIMove();
+      }
     }
 
     function syncBoardToStep(step) {
@@ -1572,12 +1603,14 @@
     }
 
     function switchMode(newMode) {
-      stopAutoPlay();
       const opening = getCurrentOpening();
       if (newMode === 'drill' && opening.moves.length === 0) {
         showToast('请先在左侧选择一套经典开局，再进行背谱练习！', 'warning');
         return;
       }
+      cancelPendingActions();
+      stopAutoPlay();
+      const prevMode = state.mode;
       state.mode = newMode;
       state.selected = null;
       state.legalMovesForSelected = [];
@@ -1585,32 +1618,59 @@
 
       if (newMode === 'drill') {
         restartDrill();
+        scrollBoardIntoViewOnMobile();
       } else if (newMode === 'study') {
         selectOpening(state.openingId, true);
       } else if (newMode === 'play') {
-        // 保持当前局面无缝进入实战
-        if (state.currentStep < state.history.length) {
-          state.history = state.history.slice(0, state.currentStep);
+        // 保持当前局面无缝进入实战（重复点击当前标签时保留已有实战进度）
+        if (prevMode !== 'play') {
+          if (state.currentStep < state.history.length) {
+            state.history = state.history.slice(0, state.currentStep);
+          }
+          state.playBaseStep = state.currentStep;
         }
         renderAllUI();
         showToast('已进入实战模式！可直接走棋对弈', 'success');
         maybeTriggerAIMove();
+        scrollBoardIntoViewOnMobile();
       }
     }
 
     function startPlayFromCurrentPosition() {
+      cancelPendingActions();
       stopAutoPlay();
       state.mode = 'play';
-      // 截断当前步之后的定式，从此局面自由继续
+      // 截断当前步之后的定式，从此局面自由继续；定式步不参与悔棋
       if (state.currentStep < state.history.length) {
         state.history = state.history.slice(0, state.currentStep);
       }
+      state.playBaseStep = state.currentStep;
       state.hintArrow = null;
       state.selected = null;
       state.legalMovesForSelected = [];
       renderAllUI();
       showToast('已基于当前局面进入实战模式！', 'success');
       maybeTriggerAIMove();
+      scrollBoardIntoViewOnMobile();
+    }
+
+    /* 把触摸/鼠标位置换算成最近的棋盘交叉点（整个格子都是有效点击区，方便手机操作） */
+    function eventToBoardCell(e) {
+      const surface = document.getElementById('board-surface');
+      if (!surface || !e) return null;
+      const rect = surface.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const svgX = ((e.clientX - rect.left) / rect.width) * 900;
+      const svgY = ((e.clientY - rect.top) / rect.height) * 1000;
+      const dc = Math.max(0, Math.min(8, Math.round((svgX - 50) / 100)));
+      const dr = Math.max(0, Math.min(9, Math.round((svgY - 50) / 100)));
+      return state.flipped ? [9 - dr, 8 - dc] : [dr, dc];
+    }
+
+    function onBoardSurfaceClick(e) {
+      if (e && typeof e.button === 'number' && e.button !== 0) return;
+      const cell = eventToBoardCell(e);
+      if (cell) onSquareClick(cell[0], cell[1]);
     }
 
     function onSquareClick(r, c) {
@@ -1645,6 +1705,14 @@
           handlePlayerMove(state.selected, [r, c]);
           return;
         }
+      }
+
+      // 再次点击已选中的棋子：取消选中
+      if (state.selected && state.selected[0] === r && state.selected[1] === c) {
+        state.selected = null;
+        state.legalMovesForSelected = [];
+        renderBoard();
+        return;
       }
 
       // 否则，如果点击的是当前走棋方的棋子，则选中它
@@ -1694,9 +1762,12 @@
           return;
         }
 
-        // 自动走对手的定式应手
-        setTimeout(() => {
-          if (state.mode !== 'drill') return;
+        // 自动走对手的定式应手（带代次校验，重新开始/切换后旧定时器自动失效）
+        const epoch = state.epoch;
+        if (state.drillTimer) clearTimeout(state.drillTimer);
+        state.drillTimer = setTimeout(() => {
+          state.drillTimer = null;
+          if (epoch !== state.epoch || state.mode !== 'drill' || state.drillCompleted) return;
           const reply = opening.moves[state.currentStep];
           if (reply) {
             executeMoveOnBoard(reply.from, reply.to, reply.comment);
@@ -1719,6 +1790,10 @@
     }
 
     function executeMoveOnBoard(from, to, comment = '') {
+      // 若在历史局面基础上重新行棋，先截断该步之后的旧记录，避免着法表错乱
+      if (state.mode === 'play' && state.currentStep < state.history.length) {
+        state.history = state.history.slice(0, state.currentStep);
+      }
       const [fr, fc] = from;
       const [tr, tc] = to;
       const piece = state.board[fr][fc];
@@ -1795,6 +1870,7 @@
     }
 
     function restartDrill() {
+      cancelPendingActions();
       stopAutoPlay();
       const opening = getCurrentOpening();
       state.board = createInitialBoard();
@@ -1807,13 +1883,16 @@
       state.drillMistakes = 0;
       state.drillCompleted = false;
       state.gameOver = false;
+      state.gameOverMessage = '';
 
       renderAllUI();
 
-      // 如果玩家练习执黑，先自动走出红方第1步
+      // 如果玩家练习执黑，先自动走出红方第1步（带代次校验，避免快速切换执方/开局时误走）
       if (state.drillSide === 'b' && opening.moves.length > 0) {
-        setTimeout(() => {
-          if (state.mode !== 'drill' || state.currentStep !== 0) return;
+        const epoch = state.epoch;
+        state.drillTimer = setTimeout(() => {
+          state.drillTimer = null;
+          if (epoch !== state.epoch || state.mode !== 'drill' || state.currentStep !== 0 || state.drillSide !== 'b') return;
           const first = opening.moves[0];
           executeMoveOnBoard(first.from, first.to, first.comment);
         }, 400);
@@ -1832,20 +1911,42 @@
     /* =========================================================================
        10. AI 对弈与提示
        ========================================================================= */
+    /* 取消所有尚未触发的 AI / 背谱自动走子，并让旧回调因代次不一致而失效 */
+    function cancelPendingActions() {
+      state.epoch++;
+      if (state.aiTimer) {
+        clearTimeout(state.aiTimer);
+        state.aiTimer = null;
+      }
+      if (state.drillTimer) {
+        clearTimeout(state.drillTimer);
+        state.drillTimer = null;
+      }
+      state.aiThinking = false;
+    }
+
     function maybeTriggerAIMove() {
       if (state.mode !== 'play' || state.opponentMode !== 'ai' || state.gameOver) return;
       if (state.turn === state.playerSide) return;
 
+      if (state.aiTimer) {
+        clearTimeout(state.aiTimer);
+        state.aiTimer = null;
+      }
+      const epoch = state.epoch;
       state.aiThinking = true;
       updateStatusUI(isInCheck(state.board, state.turn));
 
-      setTimeout(() => {
-        if (state.mode !== 'play' || state.opponentMode !== 'ai' || state.turn === state.playerSide) {
+      state.aiTimer = setTimeout(() => {
+        state.aiTimer = null;
+        if (epoch !== state.epoch) return;
+        if (state.mode !== 'play' || state.opponentMode !== 'ai' || state.turn === state.playerSide || state.gameOver) {
           state.aiThinking = false;
           updateStatusUI(isInCheck(state.board, state.turn));
           return;
         }
         const best = computeBestMove(cloneBoard(state.board), state.turn, state.aiDifficulty);
+        if (epoch !== state.epoch) return;
         state.aiThinking = false;
         if (best) {
           executeMoveOnBoard(best.from, best.to, 'AI 实战应对。');
@@ -1882,11 +1983,14 @@
         return;
       }
 
-      // 实战模式 AI 提示
+      // 实战模式 AI 提示（轮到 AI 走棋时不提示）
+      if (state.opponentMode === 'ai' && state.turn !== state.playerSide) return;
       showToast('AI 正在为您计算推荐走法...', 'info');
+      const epoch = state.epoch;
       setTimeout(() => {
+        if (epoch !== state.epoch || state.mode !== 'play' || state.gameOver) return;
         const best = computeBestMove(cloneBoard(state.board), state.turn, 2);
-        if (best) {
+        if (best && epoch === state.epoch) {
           state.hintArrow = { from: best.from, to: best.to };
           const note = getMoveNotation(state.board, best.from, best.to);
           renderArrows();
@@ -1910,8 +2014,25 @@
         return;
       }
 
-      // 人机模式下如果轮到玩家，连悔两步（玩家+AI）
-      const stepsToUndo = (state.opponentMode === 'ai' && state.turn === state.playerSide && state.history.length >= 2) ? 2 : 1;
+      // 只撤销进入实战之后走的棋，定式开局步不参与悔棋
+      const undoable = state.history.length - state.playBaseStep;
+      if (undoable <= 0) {
+        showToast('还没有可以悔的棋', 'info');
+        return;
+      }
+
+      let stepsToUndo = 1;
+      if (state.opponentMode === 'ai' && state.turn === state.playerSide) {
+        // 轮到玩家时，连悔玩家上一步与 AI 的应手；若玩家尚未走过棋则无棋可悔
+        if (undoable < 2) {
+          showToast('还没有可以悔的棋', 'info');
+          return;
+        }
+        stepsToUndo = 2;
+      }
+      stepsToUndo = Math.min(stepsToUndo, undoable);
+
+      cancelPendingActions();
       state.history.splice(state.history.length - stepsToUndo, stepsToUndo);
       syncBoardToStep(state.history.length);
       renderAllUI();
@@ -1922,13 +2043,15 @@
        11. 回放控制与辅助设置
        ========================================================================= */
     function jumpToStep(step) {
+      cancelPendingActions();
       stopAutoPlay();
-      if (state.mode === 'drill') return;
+      if (state.mode !== 'study') return;
       syncBoardToStep(step);
       renderAllUI();
     }
 
     function stepBackward() {
+      cancelPendingActions();
       stopAutoPlay();
       if (state.currentStep > 0) {
         syncBoardToStep(state.currentStep - 1);
@@ -1937,6 +2060,7 @@
     }
 
     function stepForward() {
+      cancelPendingActions();
       stopAutoPlay();
       if (state.currentStep < state.history.length) {
         syncBoardToStep(state.currentStep + 1);
@@ -1946,12 +2070,14 @@
     }
 
     function jumpToEnd() {
+      cancelPendingActions();
       stopAutoPlay();
       syncBoardToStep(state.history.length);
       renderAllUI();
     }
 
     function toggleAutoPlay() {
+      if (state.mode !== 'study') return;
       if (state.autoPlayTimer) {
         stopAutoPlay();
         return;
@@ -1963,6 +2089,10 @@
       const btn = document.getElementById('btn-autoplay');
       btn.textContent = '⏸ 暂停演示';
       state.autoPlayTimer = setInterval(() => {
+        if (state.mode !== 'study') {
+          stopAutoPlay();
+          return;
+        }
         if (state.currentStep < state.history.length) {
           syncBoardToStep(state.currentStep + 1);
           playWoodSound('move');
@@ -1996,15 +2126,18 @@
     function toggleSound() {
       state.soundEnabled = !state.soundEnabled;
       document.getElementById('btn-sound').textContent = state.soundEnabled ? '🔊 音效: 开' : '🔇 音效: 关';
+      if (state.soundEnabled) playWoodSound('move');
     }
 
     function setOpponentMode(mode) {
+      cancelPendingActions();
       state.opponentMode = mode;
       renderAllUI();
       if (mode === 'ai') maybeTriggerAIMove();
     }
 
     function setPlayerSide(side) {
+      cancelPendingActions();
       state.playerSide = side;
       state.flipped = side === 'b';
       renderAllUI();
@@ -2021,13 +2154,18 @@
       showToast('已重置至当前开局定式局面', 'info');
     }
 
-    /* 开局卡片点击：手机端为横向滑动卡片，点击后把棋盘滚回视口顶部 */
-    function onOpeningCardClick(openingId) {
-      selectOpening(openingId, true);
+    /* 手机端切到需要走棋的模式后，自动把棋盘滚回视口，省去手动上滑 */
+    function scrollBoardIntoViewOnMobile() {
       if (window.matchMedia('(max-width: 1023px)').matches) {
         const board = document.getElementById('board-wrapper');
         if (board) board.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
+    }
+
+    /* 开局卡片点击：手机端为横向滑动卡片，点击后把棋盘滚回视口顶部 */
+    function onOpeningCardClick(openingId) {
+      selectOpening(openingId, true);
+      scrollBoardIntoViewOnMobile();
     }
 
     /* 移动端适配：棋子字号跟随棋盘实际宽度等比缩放 */
@@ -2130,7 +2268,8 @@
       document.getElementById('drill-panel').classList.toggle('hidden', state.mode !== 'drill');
       document.getElementById('play-panel').classList.toggle('hidden', state.mode !== 'play');
       document.getElementById('play-cta-container').classList.toggle('hidden', state.mode === 'play');
-      document.getElementById('study-controls-row').classList.toggle('hidden', state.mode === 'drill');
+      // 棋谱回放控制行只在「棋谱学习」模式显示，实战/背谱中避免误触回放打乱对局
+      document.getElementById('study-controls-row').classList.toggle('hidden', state.mode !== 'study');
 
       // 背谱面板状态
       if (state.mode === 'drill') {
@@ -2170,10 +2309,12 @@
         });
       }
 
-      // 着法记录表
+      // 着法记录表：仅棋谱学习模式允许点击跳转，实战/背谱中为只读记录
       const table = document.getElementById('move-history-table');
+      const canJump = state.mode === 'study';
       const rounds = Math.ceil(state.history.length / 2);
       document.getElementById('history-count').textContent = `${rounds} 回合`;
+      document.getElementById('history-title').textContent = canJump ? '📜 棋谱着法记录（点击任意步跳转）' : '📜 对局着法记录';
 
       if (state.history.length === 0) {
         table.innerHTML = `<div class="p-4 text-center text-[#9A7B5C]">暂无着法记录</div>`;
@@ -2186,22 +2327,30 @@
           const rActive = state.currentStep === i + 1;
           const bActive = state.currentStep === i + 2;
 
+          const rCls = rActive ? 'bg-[#B91C1C] text-white' : 'text-[#B91C1C] hover:bg-red-50';
+          const bCls = bActive ? 'bg-[#1F2937] text-white' : 'text-[#1F2937] hover:bg-gray-100';
+          const rCell = canJump
+            ? `<button onclick="jumpToStep(${i + 1})" class="col-span-5 text-left px-2 py-1 rounded font-semibold transition ${rCls}">${rMove.notation}</button>`
+            : `<span class="col-span-5 text-left px-2 py-1 rounded font-semibold ${rCls}">${rMove.notation}</span>`;
+          const bCell = bMove
+            ? (canJump
+                ? `<button onclick="jumpToStep(${i + 2})" class="col-span-5 text-left px-2 py-1 rounded font-semibold transition ${bCls}">${bMove.notation}</button>`
+                : `<span class="col-span-5 text-left px-2 py-1 rounded font-semibold ${bCls}">${bMove.notation}</span>`)
+            : `<span class="col-span-5"></span>`;
+
           rowsHtml += `
             <div class="grid grid-cols-12 items-center px-2 py-1.5 hover:bg-[#FAF4E8]">
               <span class="col-span-2 text-center text-[#9A7B5C] font-mono">${roundNum}.</span>
-              <button onclick="jumpToStep(${i + 1})" class="col-span-5 text-left px-2 py-1 rounded font-semibold transition ${
-                rActive ? 'bg-[#B91C1C] text-white' : 'text-[#B91C1C] hover:bg-red-50'
-              }">${rMove.notation}</button>
-              ${bMove
-                ? `<button onclick="jumpToStep(${i + 2})" class="col-span-5 text-left px-2 py-1 rounded font-semibold transition ${
-                    bActive ? 'bg-[#1F2937] text-white' : 'text-[#1F2937] hover:bg-gray-100'
-                  }">${bMove.notation}</button>`
-                : `<span class="col-span-5"></span>`
-              }
+              ${rCell}
+              ${bCell}
             </div>
           `;
         }
         table.innerHTML = rowsHtml;
+        // 始终显示最新着法，长对局无需手动滚动
+        if (state.currentStep >= state.history.length) {
+          table.scrollTop = table.scrollHeight;
+        }
       }
     }
 
